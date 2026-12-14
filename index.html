@@ -1,0 +1,50 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><meta name="theme-color" content="#f6f4ee"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src data: blob:; frame-src 'self' blob:; img-src data:; form-action 'none'; base-uri 'none'"><title>私人学习室</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f4ee;color:#133e40;font:16px/1.6 system-ui}main{max-width:720px;margin:auto;padding:6vh 18px}form{max-width:420px;margin:8vh auto;background:white;padding:32px 25px;border-radius:22px;box-shadow:0 8px 45px #253b3210}h1{margin:.4em 0 .7em;font-size:26px;letter-spacing:1px}small{color:#177266;letter-spacing:2px;font-weight:600}button,input{font:inherit;border:1px solid #b9cfca;padding:12px;border-radius:11px;color:inherit}input{width:100%;margin:8px 0 12px}button{cursor:pointer;background:white}form button{background:#086c60;color:white;width:100%;font-weight:600}p{font-size:14px;color:#506c6b;margin-bottom:0}#lock{float:right;font-size:14px;padding:7px 16px}.card{width:100%;padding:18px;text-align:left;margin-bottom:13px;border:0;border-radius:16px}.card b{display:block;font-size:18px;margin:8px 0}.card span{color:#0a7768;font-size:15px}iframe{border:none;position:fixed;inset:0;width:100%;height:100%;background:#f6f4ee}output{display:block;color:#914a27;text-align:center;font-size:15px}#badge{font-size:24px;color:#16796a;letter-spacing:5px}
+</style>
+<main><form id="login"><small>PRIVATE LIBRARY</small><h1>私人学习室</h1><label>解锁码<input type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required id="secret" placeholder="粘贴 Mac 上的解锁码"></label><button>解锁学习室</button><p>解锁码只在当前页面使用，刷新后需重新输入。</p></form>
+<output id="status" role="status"></output><section hidden><button id="lock">锁定</button><small>CAMPUS ENGLISH</small><h1>大学教师日常美式英语</h1><div id="list"></div></section></main>
+<script>
+const $=q=>document.querySelector(q),msg=m=>$('#status').textContent=m
+let key=null,frame=null,busy=false
+async function read(name,k){
+ const r=await fetch('./'+name,{cache:name==='catalog.bin'?'no-store':'default',credentials:'omit',redirect:'error'})
+ if(!r.ok)throw Error('load')
+ const b=new Uint8Array(await r.arrayBuffer())
+ return crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12),additionalData:new TextEncoder().encode(name)},k,b.slice(12))
+}
+function back(){if(frame){frame.remove();frame=null;$('main').hidden=false;document.body.style.overflow=''}}
+addEventListener('message',e=>{if(frame&&e.source===frame.contentWindow&&e.data==='back')history.back()})
+addEventListener('popstate',back)
+$('#lock').onclick=()=>{key=null;$('#list').replaceChildren();$('section').hidden=true;$('#login').hidden=false;msg('')}
+async function play(item){
+ if(busy)return
+ busy=true;msg('正在载入 '+item.id+' …')
+ try{
+ const k=key,data=await read(item.file,k)
+ const html=await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'))).text()
+ if(k!==key)return
+ frame=document.createElement('iframe');frame.title=item.title;frame.setAttribute('sandbox','allow-scripts allow-popups allow-popups-to-escape-sandbox');frame.srcdoc=html
+ history.pushState({},'','#play');document.body.append(frame);$('main').hidden=true;document.body.style.overflow='hidden';msg('')
+ }catch(e){msg('加载失败，请检查网络，或使用新版 Safari 重试。')}finally{busy=false}
+}
+$('#login').onsubmit=async e=>{
+ e.preventDefault();if(busy)return;busy=true
+ try{
+ const token=$('#secret').value.trim();$('#secret').value=''
+ if(!/^[a-zA-Z0-9_-]{43}$/.test(token))throw Error('code')
+ const raw=Uint8Array.from(atob(token.replaceAll('-','+').replaceAll('_','/')+'='),c=>c.charCodeAt(0))
+ const k=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt'])
+ msg('正在解锁…')
+ const catalog=JSON.parse(new TextDecoder().decode(await read('catalog.bin',k)))
+ key=k;$('#list').replaceChildren()
+ for(const item of catalog){
+ const btn=document.createElement('button');btn.className='card'
+ for(const [tag,value] of [['small',item.id+'　·　'+item.date],['b',item.title],['span','▶ 开始学习　'+Math.floor(item.sec/60)+':'+String(item.sec%60).padStart(2,'0')]]){
+ const el=document.createElement(tag);el.textContent=value;btn.append(el)}
+ btn.onclick=()=>play(item);$('#list').append(btn)
+ }
+ $('section').hidden=false;$('#login').hidden=true;msg('')
+ }catch(err){msg(err.name==='OperationError'||err.message==='code'?'解锁码不正确，请重新粘贴。':'目录暂时无法载入，请检查网络后重试。')}finally{busy=false}
+}
+</script></html>
