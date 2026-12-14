@@ -7,15 +7,75 @@
 <script>
 const $=q=>document.querySelector(q),msg=m=>$('#status').textContent=m
 let key=null,frame=null,busy=false
-async function read(name,k){
- const r=await fetch('./'+name+(name==='catalog.bin'?'?t='+Date.now():''),{cache:name==='catalog.bin'?'no-store':'default',credentials:'omit',redirect:'error'})
- if(!r.ok)throw Error('load')
- const b=new Uint8Array(await r.arrayBuffer())
- return crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12),additionalData:new TextEncoder().encode(name)},k,b.slice(12))
+const pending=new Map()
+const memory=new Map()
+async function download(name){
+ const url='./'+name
+ if(name!=='library.bin'){
+  if(memory.has(name))return memory.get(name)
+  try{const hit=await vault('get',null,name);if(hit)return hit}catch{}
+ }
+ for(let i=0;i<2;i++){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),i?24000:11000)
+  try{
+   const res=await fetch(url+(name==='library.bin'||i?'?t='+Date.now():''),{signal:controller.signal,cache:'no-store',credentials:'omit',redirect:'error'})
+   if(!res.ok)throw Error('load')
+   return await res.arrayBuffer()
+  }catch(e){if(i)throw e}finally{clearTimeout(timer)}
+ }
 }
-function back(){if(frame){frame.remove();frame=null;$('main').hidden=false;document.body.style.overflow=''}}
+async function read(name,k){
+ if(!pending.has(name))pending.set(name,download(name).finally(()=>pending.delete(name)))
+ const b=new Uint8Array(await pending.get(name))
+ let clear
+ try{clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12),additionalData:new TextEncoder().encode(name)},k,b.slice(12))}
+ catch(e){if(name!=='library.bin'){memory.delete(name);vault('delete',null,name).catch(()=>{})}throw e}
+ if(name!=='library.bin')saveCipher(name,b).catch(()=>{})
+ else vault('put',b,'catalog').catch(()=>{})
+ return clear
+}
+async function saveCipher(name,b){
+ if(memory.has(name))return
+ memory.set(name,b)
+ if(memory.size>42)memory.delete(memory.keys().next().value)
+ if(!await vault('get',null,name))await vault('put',b,name)
+ const names=(await vault('getAllKeys')).filter(n=>n.endsWith('.bin'))
+ if(names.length>160)for(const n of names.filter(n=>!memory.has(n)).slice(0,names.length-160))await vault('delete',null,n)
+}
+function stream(item,k,target){
+ const active=new Set(),done=new Set([0]),waiting=[]
+ const valid=()=>frame===target&&key===k
+ function pump(){
+  if(!valid())return
+  while(active.size<2&&waiting.length)load(waiting.shift())
+ }
+ async function load(i){
+  if(!valid()||!Number.isInteger(i)||i<1||i>=item.parts.length||done.has(i)||active.has(i))return
+  active.add(i)
+  try{
+   const data=await read(item.parts[i],k)
+   if(valid()){target.contentWindow.postMessage({type:'chunk',i,data},'*',[data]);done.add(i)}
+  }catch{if(valid())target.contentWindow.postMessage({type:'fail',i},'*')}
+  finally{active.delete(i);pump()}
+ }
+ let started=false
+ function receive(e){
+  if(!valid()||e.source!==target.contentWindow)return
+  const {type,i}=e.data||{}
+  if(type==='ready')load(1)
+  if(type==='need')load(i)
+  if(type==='begin'&&!started){
+   started=true
+   for(let n=1;n<item.parts.length;n++)if(!active.has(n)&&!done.has(n))waiting.push(n)
+   pump()
+  }
+ }
+ addEventListener('message',receive)
+ target.release=()=>removeEventListener('message',receive)
+}
+function back(){if(frame){frame.release?.();frame.remove();frame=null;$('main').hidden=false;document.body.style.overflow=''}}
 addEventListener('message',e=>{if(frame&&e.source===frame.contentWindow&&e.data==='back')history.back()})
-let lastUpdate=0,refreshing=false
+let lastUpdate=0,refreshing=false,rendered=''
 async function refreshCatalog(){
  if(document.hidden||frame||!key||busy||refreshing||Date.now()-lastUpdate<3000)return
  refreshing=true
@@ -29,7 +89,7 @@ addEventListener('pageshow',refreshCatalog)
 addEventListener('focus',refreshCatalog)
 document.addEventListener('visibilitychange',refreshCatalog)
 setInterval(refreshCatalog,120000)
-function vault(op,k){
+function vault(op,k,id='key'){
  return new Promise((resolve,reject)=>{
   const req=indexedDB.open('campus-listening-v1',1)
   req.onupgradeneeded=()=>req.result.createObjectStore('device')
@@ -38,7 +98,7 @@ function vault(op,k){
    const db=req.result
    try{
     const tx=db.transaction('device',op==='get'?'readonly':'readwrite'),store=tx.objectStore('device')
-    const r=op==='put'?store.put(k,'key'):store[op]('key')
+    const r=op==='put'?store.put(k,id):op==='getAllKeys'?store.getAllKeys():store[op](id)
     tx.oncomplete=()=>resolve(r.result)
     tx.onabort=()=>reject(Error('storage'))
    }catch(e){reject(e)}finally{db.close()}
@@ -63,14 +123,20 @@ async function play(item){
  const k=key,data=await read(item.file,k)
  const html=await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'))).text()
  if(k!==key)return
- frame=document.createElement('iframe');frame.title=item.title;frame.setAttribute('sandbox','allow-scripts allow-popups allow-popups-to-escape-sandbox');frame.srcdoc=html
+ frame=document.createElement('iframe');frame.title=item.title;frame.setAttribute('sandbox','allow-scripts allow-popups allow-popups-to-escape-sandbox');stream(item,k,frame);frame.srcdoc=html
  history.pushState({},'','#play');document.body.append(frame);$('main').hidden=true;document.body.style.overflow='hidden';msg('')
  }catch(e){msg('加载失败，请检查网络，或使用新版 Safari 重试。')}finally{busy=false}
 }
-async function unlock(k,save,stored=false,refresh=false){
- const catalog=JSON.parse(new TextDecoder().decode(await read('catalog.bin',k)))
+async function unlock(k,save,stored=false,refresh=false,cached=null){
+ const catalog=JSON.parse(new TextDecoder().decode(cached||await read('library.bin',k)))
  if(refresh&&(key!==k||busy||frame))return
  lastUpdate=Date.now()
+ const snapshot=JSON.stringify(catalog)
+ if(refresh&&rendered===snapshot&&$('#list').childElementCount){
+  if($('#status').textContent.startsWith('暂时无法更新'))msg('')
+  return
+ }
+ rendered=snapshot
  let notice=''
  if(save){
   try{await vault('put',k);stored=true}
@@ -79,6 +145,7 @@ async function unlock(k,save,stored=false,refresh=false){
  $('#lock').dataset.saved=stored?'yes':'no'
  $('#lock').textContent=stored?'锁定并清除':'锁定'
  key=k;$('#list').replaceChildren()
+ if(catalog.length&&!navigator.connection?.saveData)read(catalog[0].file,k).catch(()=>{})
  for(const item of catalog){
  const btn=document.createElement('button');btn.className='card'
  for(const [tag,value] of [['small',item.id+'　·　'+item.date],['b',item.title],['span','▶ 开始学习　'+Math.floor(item.sec/60)+':'+String(item.sec%60).padStart(2,'0')]]){
@@ -103,6 +170,14 @@ async function restore(){
  try{k=await vault('get')}catch{}
  if(!k){promptKey();return}
  msg('正在打开学习室…')
+ try{
+  const cipher=await vault('get',null,'catalog')
+  if(cipher){
+   const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:cipher.slice(0,12),additionalData:new TextEncoder().encode('library.bin')},k,cipher.slice(12))
+   await unlock(k,false,true,false,plain)
+   lastUpdate=0;refreshCatalog();return
+  }
+ }catch{}
  try{await unlock(k,false,true)}
  catch(e){
   promptKey('自动解锁失败，请检查网络后刷新，或重新输入解锁码。')
