@@ -8,14 +8,27 @@
 const $=q=>document.querySelector(q),msg=m=>$('#status').textContent=m
 let key=null,frame=null,busy=false
 async function read(name,k){
- const r=await fetch('./'+name,{cache:name==='catalog.bin'?'no-store':'default',credentials:'omit',redirect:'error'})
+ const r=await fetch('./'+name+(name==='catalog.bin'?'?t='+Date.now():''),{cache:name==='catalog.bin'?'no-store':'default',credentials:'omit',redirect:'error'})
  if(!r.ok)throw Error('load')
  const b=new Uint8Array(await r.arrayBuffer())
  return crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12),additionalData:new TextEncoder().encode(name)},k,b.slice(12))
 }
 function back(){if(frame){frame.remove();frame=null;$('main').hidden=false;document.body.style.overflow=''}}
 addEventListener('message',e=>{if(frame&&e.source===frame.contentWindow&&e.data==='back')history.back()})
-addEventListener('popstate',back)
+let lastUpdate=0,refreshing=false
+async function refreshCatalog(){
+ if(document.hidden||frame||!key||busy||refreshing||Date.now()-lastUpdate<3000)return
+ refreshing=true
+ const previous=key
+ try{await unlock(previous,false,$('#lock').dataset.saved==='yes',true)}
+ catch{if(previous===key)msg('暂时无法更新目录，联网后将重试。')}
+ finally{refreshing=false}
+}
+addEventListener('popstate',()=>{back();refreshCatalog()})
+addEventListener('pageshow',refreshCatalog)
+addEventListener('focus',refreshCatalog)
+document.addEventListener('visibilitychange',refreshCatalog)
+setInterval(refreshCatalog,120000)
 function vault(op,k){
  return new Promise((resolve,reject)=>{
   const req=indexedDB.open('campus-listening-v1',1)
@@ -54,8 +67,10 @@ async function play(item){
  history.pushState({},'','#play');document.body.append(frame);$('main').hidden=true;document.body.style.overflow='hidden';msg('')
  }catch(e){msg('加载失败，请检查网络，或使用新版 Safari 重试。')}finally{busy=false}
 }
-async function unlock(k,save,stored=false){
+async function unlock(k,save,stored=false,refresh=false){
  const catalog=JSON.parse(new TextDecoder().decode(await read('catalog.bin',k)))
+ if(refresh&&(key!==k||busy||frame))return
+ lastUpdate=Date.now()
  let notice=''
  if(save){
   try{await vault('put',k);stored=true}
